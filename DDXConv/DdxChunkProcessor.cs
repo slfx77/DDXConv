@@ -511,8 +511,14 @@ internal sealed class DdxChunkProcessor(bool verboseLogging)
     ///     "simple split" that sliced the first linear-size bytes of a tiled stream — for a
     ///     one-axis-sub-tile file that slice is entirely disjoint from where level 0's blocks
     ///     actually live).
+    ///     <para>
+    ///         Also the decode of a 3XDR whose GPU footprint <see cref="DdxParser" /> rebuilt through the engine's
+    ///         tiling table (<see cref="DdxXdrChainRebuilder" />): that footprint is this single-chunk layout, byte
+    ///         for byte (mip 0 tiled first, then the sequential tiled chain with its packed tail), so it needs no
+    ///         route of its own.
+    ///     </para>
     /// </summary>
-    private byte[] ProcessAlignedSurfaceChain(
+    internal byte[] ProcessAlignedSurfaceChain(
         byte[] mainData, D3DTextureInfo texture, int width, int height, SurfaceLayout layout,
         ConversionOptions? options)
     {

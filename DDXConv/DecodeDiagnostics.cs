@@ -45,13 +45,16 @@ public sealed class DecodeDiagnostics
     public List<string> TruncationReasons { get; } = [];
 
     /// <summary>
-    ///     Decompressed 3XDR bytes after mip 0 that the conversion never untiles, zero padding included.
+    ///     Decompressed 3XDR bytes the conversion never untiles: on the mip-0-only route everything after mip 0,
+    ///     zero padding included; on the engine chain route (<see cref="DdxXdrRoute.EngineChain" />) only the
+    ///     bytes of tail padding blocks that hold data, because every other stream byte has a place in a level.
     /// </summary>
     public long DroppedTrailingBytes { get; private set; }
 
     /// <summary>
     ///     Blocks among <see cref="DroppedTrailingBytes" /> holding any non-zero byte: stored data the
-    ///     conversion drops, typically the levels after mip 0. Zero when the tail is only padding.
+    ///     conversion drops, typically the levels after mip 0 on the mip-0-only route. Zero when the tail is
+    ///     only padding, and on every retail file the engine chain route decodes.
     /// </summary>
     public int DroppedTrailingDataBlocks { get; private set; }
 
@@ -66,6 +69,18 @@ public sealed class DecodeDiagnostics
     ///     inferred to reach the declared chain length, not read from the atlas layout.
     /// </summary>
     public int FilledMipTailBlocks { get; private set; }
+
+    /// <summary>
+    ///     The route a 3XDR conversion took (<see cref="DdxXdrRoute.None" /> for a 3XDO, or before any 3XDR
+    ///     conversion recorded one).
+    /// </summary>
+    public DdxXdrRoute ThreeXdrRoute { get; private set; }
+
+    /// <summary>
+    ///     The first engine guard the 3XDR chain rebuild failed, as "G<i>n</i>: reason" (null when the rebuild ran,
+    ///     for a diagnostic route, and for a 3XDO).
+    /// </summary>
+    public string? ThreeXdrRefusal { get; private set; }
 
     /// <summary>True when this conversion satisfies the untile-is-a-permutation invariant.</summary>
     /// <remarks>
@@ -119,6 +134,30 @@ public sealed class DecodeDiagnostics
     public void RecordFilledMipTailBlock()
     {
         FilledMipTailBlocks++;
+    }
+
+    /// <summary>
+    ///     Records one stored block of a rebuilt 3XDR footprint that no emitted level reads (a packed-tail padding
+    ///     block). A zero block is the layout's padding, like a 3XDO's tile padding, and counts nothing; a block
+    ///     holding data is stored data the output does not carry, so its bytes join
+    ///     <see cref="DroppedTrailingBytes" /> and it counts in <see cref="DroppedTrailingDataBlocks" />.
+    /// </summary>
+    public void RecordDroppedPaddingBlock(ReadOnlySpan<byte> block)
+    {
+        if (block.ContainsAnyExcept((byte)0))
+        {
+            DroppedTrailingBytes += block.Length;
+            DroppedTrailingDataBlocks++;
+        }
+    }
+
+    /// <summary>
+    ///     Records which route a 3XDR conversion took, with the failed guard when the chain rebuild did not run.
+    /// </summary>
+    public void RecordThreeXdrRoute(DdxXdrRoute route, string? refusal = null)
+    {
+        ThreeXdrRoute = route;
+        ThreeXdrRefusal = refusal;
     }
 
     public void RecordTruncatedRead(string reason)

@@ -5,6 +5,8 @@
 
 Current status (numbers from July 2010 proto): Converts *most* textures correctly (22148 out of 26123). Generally, if you want a texture out of the game, you can probably get it with this tool. Everything I have wanted has been supported.
 
+3XDR textures (the small 32x32 and 64x64 engine-tiled ones) carry their whole mip chain: when a file is exactly what the game's loader scatters into GPU memory (its header passes the engine guards, which every retail file does), every declared level is decoded losslessly through the loader's own tiling table; otherwise the converter keeps its earlier mip-0-only output and records why.
+
 Known Issues:
 - Some textures appear to have issues with their mipmaps, I have made an effort to extract them properly, but an option to regenerate mips is included (`-g` or `--regen-mips`) so you can reliably get good data.
 - 13 3XDO files fail to convert for one reason or another. This seems to be related to them having a low resolution in at least one axis (8px or lower)

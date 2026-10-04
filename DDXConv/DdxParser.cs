@@ -62,10 +62,15 @@ public class DdxParser(bool verbose = false)
 
     /// <summary>
     ///     Convert 3XDR (engine-tiled) format.
-    ///     3XDR is simpler than 3XDO:
-    ///     - Data is already linear (NOT Morton-swizzled)
-    ///     - Contains only mip0 (no mip atlas)
-    ///     - Only requires decompression + 16-bit byte swap for Xbox 360 big-endian
+    ///     A 3XDR stores the squeezed Xenos GPU footprint of its texture as one XMemCompress stream: the engine's
+    ///     loader (<c>NiXenonSourceTextureData::CreateFromDDXFile</c>) scatters the decompressed bytes into GPU memory
+    ///     through a small rectangle table, slot by slot, and the GPU then reads the standard XG tiled layout with its
+    ///     packed mip tail. When every engine guard holds (<see cref="DdxXdrChainRebuilder" />), the footprint is
+    ///     rebuilt the same way and every declared level is untiled with the XG path the single-chunk 3XDO route
+    ///     already uses, so the full chain comes out losslessly. When a guard fails the conversion keeps its earlier
+    ///     behavior: mip 0 is untiled from the first mip-0-size bytes with the macro-block permutation, the rest of
+    ///     the stream is counted as dropped, and the output declares one level. The route taken is recorded in
+    ///     <see cref="DecodeDiagnostics.ThreeXdrRoute" />.
     /// </summary>
     private (D3DTextureInfo Texture, byte[] Data) Convert3Xdr(BinaryReader reader, ConversionOptions options)
     {
@@ -85,6 +90,14 @@ public class DdxParser(bool verbose = false)
         reader.BaseStream.Seek(-1, SeekOrigin.Current);
         var textureHeader = reader.ReadBytes(52);
         reader.ReadBytes(8); // Skip to 0x44
+
+        // The engine guards read the header the engine's way (big-endian, from file offset 0: the version is the
+        // u16 at 6, the footprint size at 0x3C and the chunk-1 size at 0x40 are u32), so the whole 0x44-byte header
+        // is kept beside the sequential reads above.
+        var payloadStart = reader.BaseStream.Position;
+        reader.BaseStream.Seek(0, SeekOrigin.Begin);
+        var fileHeader = reader.ReadBytes(DdxXdrChainRebuilder.HeaderSize);
+        reader.BaseStream.Seek(payloadStart, SeekOrigin.Begin);
 
         var texture = _headerWriter.ParseD3DTextureHeaderWithDimensions(textureHeader, out var width, out var height);
 
@@ -113,6 +126,8 @@ public class DdxParser(bool verbose = false)
         if (options.NoUntile)
         {
             textureData = options.SkipEndianSwap ? decompressed : TextureUtilities.SwapEndian16(decompressed);
+            texture.MipLevels = 1;
+            options.Diagnostics?.RecordThreeXdrRoute(DdxXdrRoute.Diagnostic);
         }
         else if (options.ForceMorton)
         {
@@ -121,6 +136,15 @@ public class DdxParser(bool verbose = false)
             var mainData = decompressed.Length > mainSize ? decompressed[..mainSize] : decompressed;
             textureData = TextureUtilities.UnswizzleMortonDxt(mainData, width, height, texture.ActualFormat,
                 !options.SkipEndianSwap);
+            texture.MipLevels = 1;
+            options.Diagnostics?.RecordThreeXdrRoute(DdxXdrRoute.Diagnostic);
+        }
+        else if (DdxXdrChainRebuilder.TryPlan(fileHeader, compressedData.Length, out var plan, out var refusal) &&
+                 DdxXdrChainRebuilder.AcceptsStream(plan, decompressed.Length, consumed, out refusal))
+        {
+            // Every engine guard holds: the file is exactly what the engine loads, so rebuild its GPU footprint
+            // and untile every declared level (the output's MipLevels is set by the chain decode).
+            textureData = ConvertEngineChain(decompressed, plan, texture, width, height, options);
         }
         else
         {
@@ -134,14 +158,54 @@ public class DdxParser(bool verbose = false)
             // chain, or zero padding. The two diagnostic branches above crop by their own rules and are not
             // counted.
             options.Diagnostics?.RecordDroppedTrailing(decompressed.AsSpan(), (int)mip0Size, blockSize);
+            texture.MipLevels = 1;
+            options.Diagnostics?.RecordThreeXdrRoute(DdxXdrRoute.MipZeroOnly, refusal);
+            if (verbose)
+                Console.WriteLine($"3XDR: mip 0 only ({refusal})");
         }
 
         // Update texture info
         texture.Width = width;
         texture.Height = height;
-        texture.MipLevels = 1;
 
         return (texture, textureData);
+    }
+
+    /// <summary>
+    ///     The guarded 3XDR route: scatter the stream into the engine's footprint (<see cref="DdxXdrChainRebuilder" />)
+    ///     and untile every declared level through the single-chunk 3XDO chain decode, which already handles the tiled
+    ///     mip 0, the tiled 32-texel level of a 64 and the packed tail at their XG offsets. Nothing is counted as
+    ///     trailing, because every stream byte has a place; only a tail padding block holding data is counted, as a
+    ///     dropped data block.
+    /// </summary>
+    private byte[] ConvertEngineChain(byte[] stream, in DdxXdrChainPlan plan, D3DTextureInfo texture, int width,
+        int height, ConversionOptions options)
+    {
+        var footprint = DdxXdrChainRebuilder.Scatter(stream, plan);
+        if (verbose)
+            Console.WriteLine(
+                $"3XDR: engine chain: table row {plan.TmbType}, slots {plan.StartSlot}..{plan.EndSlot - 1}, " +
+                $"{stream.Length} stream bytes scattered into a {footprint.Length}-byte footprint");
+
+        _mipAtlasUnpacker.WriteDdsFileCallback = _headerWriter.WriteAuxDdsFile;
+        var chunkProcessor = new DdxChunkProcessor(verbose)
+        {
+            UnswizzleDxtTexture = UnswizzleDxtTexture,
+            UnswizzleDxtTextureHeuristic = UnswizzleDxtTextureHeuristic,
+            UnpackMipAtlas = _mipAtlasUnpacker.UnpackMipAtlas,
+            WriteDdsFile = _headerWriter.WriteAuxDdsFile
+        };
+        var layout = SurfaceLayout.For(width, height, texture.ActualFormat);
+        var textureData = chunkProcessor.ProcessAlignedSurfaceChain(footprint, texture, width, height, layout, options);
+
+        var paddingWithData = DdxXdrChainRebuilder.RecordTailPadding(footprint, plan, options.Diagnostics);
+        options.Diagnostics?.RecordThreeXdrRoute(DdxXdrRoute.EngineChain);
+        if (verbose)
+            Console.WriteLine(
+                $"3XDR: engine chain: {texture.MipLevels} of {plan.Levels} declared level(s) untiled, " +
+                $"{paddingWithData} tail padding block(s) with data");
+
+        return textureData;
     }
 
     /// <summary>
